@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+websockets
+groq
+SpeechRecognition
+PyAudio
+pyttsx3
+PyAutoGUI
