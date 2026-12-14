@@ -6,3 +6,8 @@ SpeechRecognition
 PyAudio
 pyttsx3
 PyAutoGUI
+pyperclip
+PyGetWindow
+pywin32
+comtypes
+Pillow

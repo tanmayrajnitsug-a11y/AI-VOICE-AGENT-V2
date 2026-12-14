@@ -1,269 +1,162 @@
 """
-V-ROOM Backend Bridge
-=====================
-Connects the VoiceAgent to the frontend via WebSocket.
+V-ROOM backend: runs the voice agent and streams its activity to the web UI.
 
-Install deps:
-    pip install fastapi uvicorn websockets groq
-
-Run:
-    export GROQ_API_KEY="your_groq_api_key_here"
-    python backend.py
-Then open index.html and click CONNECT.
+    python backend.py      → then open http://localhost:5000
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import threading
-from typing import Set
+import time
+from contextlib import asynccontextmanager
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from groq import Groq
+from fastapi.responses import FileResponse, JSONResponse
 
-# Import your voice agent
-from room_agent import VoiceAgent
+import config
+from llm import llm
+from room_agent import VoiceAgent, setup_logging
 
-# ── FastAPI app ──────────────────────────────────────────────────────────────
-app = FastAPI()
+log = logging.getLogger("vroom.backend")
 
+ALLOWED_ORIGINS = {
+    "null",  # index.html opened straight from disk
+    f"http://localhost:{config.PORT}",
+    f"http://127.0.0.1:{config.PORT}",
+}
+
+
+class Hub:
+    """Fan-out of agent events to every connected browser tab (thread-safe)."""
+
+    def __init__(self) -> None:
+        self.clients: set[WebSocket] = set()
+        self.loop: asyncio.AbstractEventLoop | None = None
+
+    def publish(self, kind: str, **data: Any) -> None:
+        """Called from any thread (agent, speech)."""
+        if self.loop is None or not self.clients:
+            return
+        message = json.dumps({"type": kind, **data}, default=str)
+        asyncio.run_coroutine_threadsafe(self._broadcast(message), self.loop)
+
+    async def _broadcast(self, message: str) -> None:
+        dead: list[WebSocket] = []
+        for ws in list(self.clients):
+            try:
+                await ws.send_text(message)
+            except Exception:  # noqa: BLE001
+                dead.append(ws)
+        for ws in dead:
+            self.clients.discard(ws)
+
+
+hub = Hub()
+agent = VoiceAgent(emit=hub.publish)
+_server: uvicorn.Server | None = None
+
+
+def _run_agent() -> None:
+    """Run the voice agent; when it stops (e.g. "shambles"), stop the whole backend too."""
+    try:
+        agent.run()
+    finally:
+        log.info("Agent stopped — shutting down the backend.")
+        time.sleep(0.5)  # let the final "shutdown" state reach the UI
+        if _server is not None:
+            _server.should_exit = True
+        else:  # started some other way (e.g. `uvicorn backend:app`)
+            os._exit(0)
+_groq_cache: dict[str, float | bool] = {"ok": False, "checked": 0.0}
+
+
+def groq_ok() -> bool:
+    """Groq health, cached for a minute so the UI can poll freely."""
+    if time.monotonic() - float(_groq_cache["checked"]) > 60:
+        _groq_cache["ok"] = llm.ping()
+        _groq_cache["checked"] = time.monotonic()
+    return bool(_groq_cache["ok"])
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    hub.loop = asyncio.get_running_loop()
+    thread = threading.Thread(target=_run_agent, name="voice-agent", daemon=True)
+    thread.start()
+    log.info("V-ROOM ready → http://localhost:%s", config.PORT)
+    yield
+    agent.stop()
+
+
+app = FastAPI(title="V-ROOM", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origins=sorted(ALLOWED_ORIGINS),
+    allow_methods=["GET"],
     allow_headers=["*"],
 )
 
-# ── Connected WebSocket clients ──────────────────────────────────────────────
-connected_clients: Set[WebSocket] = set()
 
-# Store the main event loop so background threads can post to it
-_main_loop: asyncio.AbstractEventLoop | None = None
-
-
-async def broadcast(msg: dict):
-    """Send a message to all connected frontend clients."""
-    dead = set()
-    for ws in connected_clients:
-        try:
-            await ws.send_text(json.dumps(msg))
-        except Exception:
-            dead.add(ws)
-    connected_clients -= dead
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(config.UI_FILE)
 
 
-def broadcast_sync(msg: dict):
-    """Thread-safe broadcast from the voice agent thread."""
-    if _main_loop is None:
-        return  # server not ready yet, silently skip
-    asyncio.run_coroutine_threadsafe(broadcast(msg), _main_loop)
-    
-    
-def send_routing_info(info):
-    broadcast_sync({
-        "type": "routing",
-        **info
-    })
-
-
-def send_planner_status(status):
-    broadcast_sync({
-        "type": "planner",
-        "status": status
-    })
-
-
-def send_executor_status(status):
-    broadcast_sync({
-        "type": "executor",
-        "status": status
-    })
-
-
-def send_memory_status(status):
-    broadcast_sync({
-        "type": "memory",
-        "status": status
-    })
-
-
-def send_vision_status(status):
-    broadcast_sync({
-        "type": "vision",
-        "status": status
-    })    
-
-
-# ── Patched VoiceAgent ───────────────────────────────────────────────────────
-class BridgedVoiceAgent(VoiceAgent):
-    """Extends VoiceAgent to push transcript + state to the frontend."""
-
-    def speak(self, text: str) -> None:
-        # Push to frontend first
-        broadcast_sync({"type": "agent", "text": text})
-        # Then speak normally
-        super().speak(text)
-        
-    def broadcast_ai_status(self):
-     """Broadcast current AI status to frontend."""
-
-     routing = getattr(self, "last_routing_info", {})
-
-     if routing:
-            send_routing_info({
-                "model": routing.get("model", "--"),
-                "task_type": routing.get("task_type", "--"),
-                "confidence": routing.get("confidence", 0),
-                "reason": routing.get("reason", "--"),
-                "keywords": routing.get("matched_keywords", []),
-                "estimated_latency": routing.get("estimated_latency", "--")
-            })
-
-            send_planner_status(
-                getattr(self, "planner_status", "Idle")
-            )
-
-            send_executor_status(
-                getattr(self, "executor_status", "Idle")
-            )
-
-            send_memory_status(
-                getattr(self, "memory_status", "Ready")
-            )
-
-            send_vision_status(
-                getattr(self, "vision_status", "Ready")
-            )    
-
-
-    def listen(self, timeout: int = 6, phrase_time_limit: int = 8) -> str:
-        broadcast_sync({"type": "state", "state": "listening"})
-        try:
-            result = super().listen(timeout=timeout, phrase_time_limit=phrase_time_limit)
-            if result:
-                broadcast_sync({"type": "you", "text": result})
-            broadcast_sync({"type": "state", "state": "processing"})
-            return result
-        except Exception as e:
-            broadcast_sync({"type": "state", "state": "room_active"})
-            raise e
-
-    def handle_command(self, command: str) -> bool:
-        cleaned = command.strip().lower()
-
-        # Exit
-        if cleaned in self.EXIT_WORDS:
-            result = super().handle_command(command)
-            broadcast_sync({"type": "state", "state": "collapsed"})
-            return result
-
-        # Activate Room
-        if not self.room_active and cleaned == self.TRIGGER_WORD:
-            result = super().handle_command(command)
-            broadcast_sync({"type": "state", "state": "room_active"})
-            return result
-
-        # Normal commands
-        result = super().handle_command(command)
-
-        self.broadcast_ai_status()
-
-        if self.room_active:
-            broadcast_sync({"type": "state", "state": "room_active"})
-
-        return result
-
-
-# ── Agent instance + thread ──────────────────────────────────────────────────
-agent = BridgedVoiceAgent()
-agent_thread = None
-
-
-def run_agent():
-    agent.run()
-
-
-def start_agent():
-    global agent_thread
-    if agent_thread is None or not agent_thread.is_alive():
-        agent_thread = threading.Thread(target=run_agent, daemon=True)
-        agent_thread.start()
-
-
-# ── Capture event loop on startup ────────────────────────────────────────────
-@app.on_event("startup")
-async def startup():
-    global _main_loop
-    _main_loop = asyncio.get_running_loop()
-
-
-# ── HTTP endpoints ────────────────────────────────────────────────────────────
 @app.get("/status")
-async def status():
-    """Health check — also verifies Groq is reachable."""
-    groq_ok = False
-    api_key = os.environ.get("GROQ_API_KEY", "")
-    
-    if not api_key:
-        # Try to pull key if it's stored directly inside the class object
-        api_key = getattr(agent, "GROQ_API_KEY", "")
-
-    if api_key:
-        try:
-            # FIXED: Changed the plain key text call to reference the parsed api_key variable
-            client = Groq(api_key=api_key)
-            # Cheap call: list available models instead of running a full completion
-            client.models.list()
-            groq_ok = True
-        except Exception as e:
-            print(f"Status check Groq error: {e}")
-            groq_ok = False
-
-    return {"status": "ok", "groq_ok": groq_ok, "room_active": agent.room_active}
+async def status() -> JSONResponse:
+    ok = await asyncio.to_thread(groq_ok)
+    return JSONResponse({"status": "ok", "groq_ok": ok, **agent.snapshot()})
 
 
-@app.get("/start")
-async def start():
-    """Start the voice agent loop in background thread."""
-    start_agent()
-    return {"started": True}
+@app.get("/memories")
+async def memories() -> JSONResponse:
+    return JSONResponse({"memories": agent.memory.list_memories()})
 
 
-# ── WebSocket endpoint ────────────────────────────────────────────────────────
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    connected_clients.add(websocket)
+async def websocket_endpoint(ws: WebSocket) -> None:
+    # Block other websites from driving your desktop through this socket.
+    origin = ws.headers.get("origin", "null")
+    if origin not in ALLOWED_ORIGINS:
+        log.warning("Rejected WebSocket from origin %s", origin)
+        await ws.close(code=1008)
+        return
 
-    # Auto-start agent when first client connects
-    start_agent()
-
-    # Send current state
-    await websocket.send_text(json.dumps({
-        "type": "state",
-        "state": "room_active" if agent.room_active else "idle"
-    }))
-
+    await ws.accept()
+    hub.clients.add(ws)
+    await ws.send_text(json.dumps({"type": "hello", **agent.snapshot()}, default=str))
     try:
         while True:
-            data = await websocket.receive_text()
-            msg = json.loads(data)
-
-            # Frontend can request a manual listen trigger
-            if msg.get("action") == "trigger_listen":
-                await websocket.send_text(json.dumps({
-                    "type": "agent",
-                    "text": "Manual trigger received — agent is already listening via mic."
-                }))
-
+            try:
+                msg = json.loads(await ws.receive_text())
+            except json.JSONDecodeError:
+                continue
+            action = msg.get("action")
+            if action == "command":
+                agent.submit_text(str(msg.get("text", ""))[:2000])
+            elif action == "trigger_listen":
+                if agent.mic_ok:
+                    agent.request_listen()
+                else:
+                    await ws.send_text(json.dumps({"type": "agent", "id": 0, "final": True,
+                                                   "text": "No microphone detected — type your command instead."}))
+            elif action == "ping":
+                await ws.send_text(json.dumps({"type": "pong"}))
     except WebSocketDisconnect:
-        connected_clients.discard(websocket)
+        pass
+    finally:
+        hub.clients.discard(ws)
 
 
-# ── Entry point ───────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    print("V-ROOM Backend starting on http://localhost:5000")
-    print("Open index.html in your browser and click CONNECT")
-    uvicorn.run(app, host="0.0.0.0", port=5000, log_level="warning")
+    setup_logging()
+    print(f"V-ROOM backend → http://localhost:{config.PORT}")
+    _server = uvicorn.Server(uvicorn.Config(app, host=config.HOST, port=config.PORT, log_level="warning"))
+    _server.run()

@@ -196,26 +196,46 @@ HTML Dashboard
 
 ---
 
+# 🆕 What's New (v3)
+
+- **Working models again** – Groq retired the old Llama models; V-ROOM now uses Qwen 3.8 (fast chat + vision) and GPT-OSS-120B (coding / reasoning).
+- **Whisper speech recognition** with Google as a fallback, and a vocabulary hint for the wake word.
+- **Streaming replies** – V-ROOM starts speaking the first sentence while the rest is still being generated.
+- **Waits for you to finish** – longer end-of-speech pause and a fixed mic threshold so it doesn't cut you off.
+- **"Shambles" shuts everything down** – agent, backend and dashboard.
+- **Open any installed app by name** – everything in the Start menu (incl. Store apps), with nicknames like "vs code".
+- **Window control by name** – switch to, close, minimize, maximize, list open windows.
+- **Click anything by name** – "click the subscribe button" uses Windows UI Automation (exact, ~0.4 s), falling back to a grid-based vision lookup.
+- **Desktop automation** – type, press keys, scroll, copy/paste, tabs, volume, media keys.
+- **New dashboard** – glassmorphism HUD in Jarvis colours with an animated arc-reactor core, text command box and auto-reconnect.
+- **Safer backend** – listens on localhost only and rejects WebSocket connections from other websites.
+
+---
+
 # 📂 Main Modules
 
-- `room_agent.py` – Main AI voice agent
-- `backend.py` – FastAPI backend & WebSocket bridge
-- `planner.py` – Task planner
-- `router.py` – AI model router
-- `executor.py` – Task executor
+- `room_agent.py` – Main voice agent (listen → plan → act → speak)
+- `backend.py` – FastAPI backend, WebSocket bridge, serves the dashboard
+- `config.py` – Every setting in one place (models, voice, timings, port)
+- `llm.py` – Groq client: chat, streaming, vision, Whisper, text-to-speech
+- `speech.py` – Microphone input and voice output
+- `planner.py` – Turns a command into steps
+- `router.py` – Picks the model for each conversation
+- `executor.py` – Runs the steps
+- `tools.py` – Browser, automation, vision, memory and system tools
+- `desktop.py` – Installed-app launcher, window control, click-by-name
 - `memory.py` – Persistent memory
-- `vision.py` – Screen understanding
 - `index.html` – Live dashboard
 
 ---
 
-# ⚙️ Installation
+# ⚙️ Installation (Windows)
 
 ## 1. Clone
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/V-ROOM.git
-cd V-ROOM
+git clone https://github.com/tanmayrajnitsug-a11y/AI-VOICE-AGENT-V2.git
+cd AI-VOICE-AGENT-V2
 ```
 
 ## 2. Install
@@ -224,48 +244,58 @@ cd V-ROOM
 pip install -r requirements.txt
 ```
 
-## 3. Set Groq API Key
+## 3. Add your Groq API key
 
-Windows
+Copy `.env.example` to `.env` and put your key in it (get one free at https://console.groq.com/keys).
+`.env` is git-ignored, so the key never gets committed.
 
-```cmd
-set GROQ_API_KEY=YOUR_GROQ_API_KEY
-```
+Optional: for the natural Orpheus voice, accept its terms once in the
+[Groq playground](https://console.groq.com/playground?model=canopylabs%2Forpheus-v1-english); otherwise the Windows voice is used.
 
-Linux/macOS
+## 4. Run
 
-```bash
-export GROQ_API_KEY=YOUR_GROQ_API_KEY
-```
-
-## 4. Run Backend
+Double-click `start_vroom.bat`, or:
 
 ```bash
 python backend.py
 ```
 
-Open the dashboard in your browser and connect.
+Then open http://localhost:5000. Say **"room"**, then your command.
 
 ---
 
 # 🎙️ Example Voice Commands
 
 ### Browser
-- Open Chrome
-- Open Gmail
-- Open GitHub
-- Open YouTube
+- Open YouTube / Gmail / GitHub
+- Open YouTube and search lofi beats
+- Play arijit singh songs
+- Ask ChatGPT how black holes work
 - Search Python tutorials
 
+### Apps & Windows
+- Open VS Code / Open Word / Open Calculator
+- Switch to Chrome
+- Minimize Spotify / Maximize VS Code
+- Close Notepad
+- What windows are open?
+
+### Click & Control
+- Click the subscribe button
+- Press the sign in button
+- Double click settings
+- Type hello world / Press control c
+- Scroll down / Volume up / New tab / Go back
+
 ### Memory
-- Remember I have an exam tomorrow
+- Remember my exam is on Friday
 - What do you remember?
 - Forget my exam
 
 ### Vision
-- Describe my screen
+- What's on my screen?
 - Read the text on my screen
-- Summarize my screen
+- Take a screenshot
 
 ### Chat
 - Explain recursion
@@ -273,8 +303,9 @@ Open the dashboard in your browser and connect.
 - Compare C++ and Python
 
 ### System
-- Room
-- Shambles
+- Room – wake up
+- What time is it?
+- Shambles – shut V-ROOM down
 
 ---
 
@@ -289,11 +320,14 @@ Open the dashboard in your browser and connect.
 - Screen understanding
 - Live dashboard
 - Natural language conversations
+- Launching apps and controlling windows by name
+- Clicking on-screen buttons and links by name
 
 ---
 
 # 🔮 Future Improvements
 
+- Multi-step screen tasks (look → decide → act loop)
 - File explorer automation
 - Email automation
 - Calendar integration

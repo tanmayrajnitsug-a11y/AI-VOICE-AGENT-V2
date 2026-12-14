@@ -1,665 +1,390 @@
-import json
-import os
-import platform
-import shutil
-import subprocess
-import time
-import urllib.parse
-import webbrowser
-from pathlib import Path
+"""
+V-ROOM voice agent core.
+
+Run on its own (voice + console):   python room_agent.py
+Run with the web UI:                python backend.py
+"""
+
+from __future__ import annotations
+
+import itertools
+import logging
+import queue
+import re
 import sys
-from groq import Groq
+import threading
+import time
+from collections import deque
+from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from typing import Any, Callable
 
-import pyautogui
-import pyttsx3
-import speech_recognition as sr
-
-from executor import AgentExecutor, ToolName
+import config
+from executor import AgentExecutor
+from llm import LLMError, llm
 from memory import MemoryManager
-from planner import TaskPlan, TaskPlanner, TaskType
-from router import ModelRouter
-from vision import VisionManager
+from planner import Intent, Plan, TaskPlanner
+from router import ModelRouter, RoutingDecision
+from speech import Listener, MicrophoneUnavailable, Speaker, play_sound, split_sentences
+from desktop import AppLauncher, ScreenClicker, WindowManager
+from tools import AutomationTool, BrowserTool, MemoryTool, SystemTool, VisionTool, WindowTool
 
+log = logging.getLogger("vroom.agent")
 
-def resource_path(relative_path):
+# The Windows console defaults to cp1252 and crashes on characters like "‑" or emoji.
+for _stream in (sys.stdout, sys.stderr):
     try:
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = Path(".").absolute()
-    return Path(base_path) / relative_path
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+Emit = Callable[..., None]
+
+PERSONA = (
+    f"You are {config.ASSISTANT_NAME}, a sharp, witty voice assistant in the spirit of JARVIS. "
+    "Your replies are spoken aloud, so: short punchy sentences, no lists, no markdown, no emoji "
+    "(unless asked for code). Default to two or three sentences; go longer only when asked. "
+    "Be direct and confident. Never say 'As an AI'. If you don't know something current, say so briefly. "
+    "You can open websites, search, control the desktop, read the screen and remember facts — "
+    "those are handled by commands, so in conversation just answer."
+)
+
+_WAKE_RE = re.compile(
+    r"^\W*(?:" + "|".join(re.escape(w) for w in sorted(config.TRIGGER_WORDS, key=len, reverse=True)) + r")\b[\s,.!?-]*",
+    re.I,
+)
+_SOUNDALIKES = set(config.WAKE_SOUNDALIKES)
 
 
-try:
-    import winsound
-except ImportError:
-    winsound = None
+def is_wake(text: str) -> bool:
+    return bool(_WAKE_RE.match(text)) or text.strip(" .!?,").casefold() in _SOUNDALIKES
+
+
+def is_exit(text: str) -> bool:
+    return bool(_EXIT_RE.match(text.strip(" .!?,").casefold()))
+
+
+_EXIT_RE = re.compile(r"^(?:" + "|".join(re.escape(w) for w in config.EXIT_WORDS) + r")$", re.I)
+
+_LISTEN = object()          # queue marker: "start listening now" (UI mic button)
+_LISTEN_PASSIVE = object()  # internal marker: idle listening between UI events
+
+
+def setup_logging(level: int = logging.INFO) -> None:
+    root = logging.getLogger()
+    if root.handlers:
+        return
+    root.setLevel(level)
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S")
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(fmt)
+    root.addHandler(console)
+    try:
+        file = RotatingFileHandler(config.LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+        file.setFormatter(fmt)
+        root.addHandler(file)
+    except OSError:
+        pass
+    for noisy in ("httpx", "httpcore", "groq", "urllib3", "comtypes"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 class VoiceAgent:
-    # NOTE: It is best practice to load this from an environment variable.
-    # e.g., os.environ.get("GROQ_API_KEY", "your_fallback_key")
-    GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-    MODEL = "llama-3.1-8b-instant"
+    """Listens, plans, acts and talks. All UI updates go through `emit`."""
 
-    APP_URLS = {
-        "chrome": "https://www.google.com",
-        "google": "https://www.google.com",
-        "youtube": "https://www.youtube.com",
-        "chatgpt": "https://chat.openai.com",
-        "chat gpt": "https://chat.openai.com",
-    }
-
-    TRIGGER_WORD = "room"
-    EXIT_WORDS = {"shambles", "shamble", "exit", "quit", "close room"}
-    ROOM_SOUND_FILE = resource_path("room_sound.wav")
-
-    def __init__(self) -> None:
-        self.recognizer = sr.Recognizer()
-        self.voice_enabled = True
+    def __init__(self, emit: Emit | None = None) -> None:
+        self._emit_cb = emit
+        self.state = "idle"
         self.room_active = False
-        self.current_app = ""
-        self.conversation_history: list[dict[str, str]] = []
-        self.router = ModelRouter()
+        self.mic_ok = False
+        self._running = threading.Event()
+        self._inbox: queue.Queue[Any] = queue.Queue()
+        self._ids = itertools.count(1)
+        self.history: deque[dict[str, str]] = deque(maxlen=config.HISTORY_TURNS * 2)
+        self.last_routing: RoutingDecision | None = None
+
+        self.speaker = Speaker(on_speaking=self._on_speaking)
+        self.listener = Listener()
         self.memory = MemoryManager()
-        self.vision = VisionManager()
         self.planner = TaskPlanner()
-        self.executor = AgentExecutor()
-        self.last_routing_info: dict[str, object] = {}
-        self.executor.register_tool(ToolName.BROWSER, self._execute_browser_action)
-        self.executor.register_tool(ToolName.MEMORY, self._execute_memory_action)
-        self.executor.register_tool(ToolName.VISION, self._execute_vision_action)
-        self.executor.register_tool(ToolName.CHAT, self._execute_chat_action)
-        self.executor.register_tool(ToolName.SYSTEM, self._execute_system_action)
-        
-        # FIXED: Corrected the API attribute reference here to point to GROQ_API_KEY
-        self._groq_client = Groq(api_key=self.GROQ_API_KEY) if self.GROQ_API_KEY else None
+        self.router = ModelRouter()
+        self.launcher = AppLauncher()          # indexes installed apps in the background
+        self.windows = WindowManager()
+        self.browser = BrowserTool(self.launcher)
+        self.executor = AgentExecutor(on_status=lambda s: self.emit("executor", status=s))
+        self.executor.register_tool("browser", self.browser)
+        self.executor.register_tool("automation", AutomationTool(ScreenClicker(), notify=self.say))
+        self.executor.register_tool("window", WindowTool(self.windows, self.launcher))
+        self.executor.register_tool("vision", VisionTool())
+        self.executor.register_tool("memory", MemoryTool(self.memory))
+        self.executor.register_tool("system", SystemTool())
 
-    # ------------------------------------------------------------------
-    # TTS
-    # ------------------------------------------------------------------
-
-    def _make_engine(self):
-        """Create a fresh pyttsx3 engine each time to avoid Windows reuse bug."""
-        engine = pyttsx3.init()
-        voices = engine.getProperty("voices")
-        if voices:
-            engine.setProperty("voice", voices[0].id)
-        engine.setProperty("rate", 150)
-        engine.setProperty("volume", 1.0)
-        return engine
-
-    def _speak_with_system_tts(self, text: str) -> bool:
-        system = platform.system().lower()
-        try:
-            if system == "windows":
-                safe_text = text.replace("'", "''")
-                ps_script = (
-                    "Add-Type -AssemblyName System.Speech; "
-                    "$speak = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                    f"$speak.Speak('{safe_text}')"
-                )
-                subprocess.run(
-                    ["powershell", "-Command", ps_script], check=False)
-                return True
-            if system == "darwin" and shutil.which("say"):
-                subprocess.run(["say", text], check=False)
-                return True
-            if shutil.which("spd-say"):
-                subprocess.run(["spd-say", text], check=False)
-                return True
-            if shutil.which("espeak"):
-                subprocess.run(["espeak", text], check=False)
-                return True
-        except Exception as exc:
-            print(f"Virtual-Room (system tts error): {exc}")
-        return False
-
-    def speak(self, text: str) -> None:
-        print(f"Virtual-Room: {text}")
-        if not self.voice_enabled:
+    # ── events ────────────────────────────────────────────────────────────
+    def emit(self, kind: str, **data: Any) -> None:
+        if self._emit_cb is None:
             return
         try:
-            engine = self._make_engine()
-            engine.say(text)
-            engine.runAndWait()
-            engine.stop()
-        except Exception as exc:
-            print(f"Virtual-Room (pyttsx3 voice error): {exc}")
-            if not self._speak_with_system_tts(text):
-                self.voice_enabled = False
-                print("Virtual-Room (voice disabled): no working TTS backend found.")
+            self._emit_cb(kind, **data)
+        except Exception:  # noqa: BLE001 - UI problems must never break the agent
+            log.debug("emit failed", exc_info=True)
 
-    # ------------------------------------------------------------------
-    # Microphone
-    # ------------------------------------------------------------------
+    def set_state(self, state: str) -> None:
+        if state != self.state:
+            self.state = state
+            self.emit("state", state=state)
 
-    def listen(self, timeout: int = 6, phrase_time_limit: int = 8) -> str:
-        try:
-            with sr.Microphone() as source:
-                print("Listening...")
-                self.recognizer.adjust_for_ambient_noise(source, duration=1.5)
-                self.recognizer.energy_threshold = 400
-                self.recognizer.dynamic_energy_threshold = False
-                audio = self.recognizer.listen(
-                    source, timeout=timeout, phrase_time_limit=phrase_time_limit,
-                )
-        except OSError:
-            self.speak("No microphone found. Please connect a microphone.")
-            return ""
+    def _on_speaking(self, speaking: bool) -> None:
+        if speaking:
+            self.set_state("speaking")
+        elif self.state == "speaking":
+            self.set_state("room_active" if self.room_active else "idle")
 
-        text = self.recognizer.recognize_google(audio)
-        command = text.strip().lower()
-        print(f"You: {command}")
-        return command
-
-    # ------------------------------------------------------------------
-    # Sound effect
-    # ------------------------------------------------------------------
-
-    def play_room_sound(self) -> None:
-        if not self.ROOM_SOUND_FILE.exists():
-            return
-        try:
-            if winsound:
-                winsound.PlaySound(str(self.ROOM_SOUND_FILE),
-                                   winsound.SND_FILENAME)
-                return
-            if shutil.which("afplay"):
-                subprocess.run(
-                    ["afplay", str(self.ROOM_SOUND_FILE)], check=False)
-                return
-            if shutil.which("aplay"):
-                subprocess.run(
-                    ["aplay", str(self.ROOM_SOUND_FILE)], check=False)
-                return
-            if shutil.which("paplay"):
-                subprocess.run(
-                    ["paplay", str(self.ROOM_SOUND_FILE)], check=False)
-        except Exception as exc:
-            print(f"Room sound error: {exc}")
-
-    # ------------------------------------------------------------------
-    # Groq
-    # ------------------------------------------------------------------
-
-    def _call_groq(self, prompt: str, system_prompt: str, timeout: int = 20, model: str | None = None) -> str | None:
-        if self._groq_client is None:
-            print("Groq call error: no API key configured (set GROQ_API_KEY env var).")
-            self.speak("I could not reach Groq. The API key is not configured.")
-            return None
-        try:
-            response = self._groq_client.chat.completions.create(
-                model=model or self.MODEL,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
-                max_tokens=1024,
-                temperature=0.7,
-            )
-            return response.choices[0].message.content.strip()
-        except Exception as exc:
-            print(f"Groq call error: {exc}")
-            self.speak("I could not reach Groq. Check your API key or internet.")
-            return None
-
-    # ------------------------------------------------------------------
-    # Intent parsing
-    # ------------------------------------------------------------------
-
-    def _quick_intent(self, command: str) -> dict | None:
-        if command in {"open chrome", "open google"}:
-            return {"action": "open", "app": "chrome", "query": ""}
-        if command == "open youtube":
-            return {"action": "open", "app": "youtube", "query": ""}
-        if command in {"open chatgpt", "open chat gpt"}:
-            return {"action": "open", "app": "chatgpt", "query": ""}
-        if command.startswith("search "):
-            return {"action": "search", "app": "", "query": command[7:].strip()}
-        if command.startswith("search on youtube "):
-            return {"action": "open_and_search", "app": "youtube", "query": command[18:].strip()}
-        if command.startswith("open youtube and search "):
-            return {"action": "open_and_search", "app": "youtube", "query": command[24:].strip()}
-        if command.startswith("open chat gpt and search "):
-            return {"action": "open_and_search", "app": "chatgpt", "query": command[25:].strip()}
-        if command.startswith("open chatgpt and search "):
-            return {"action": "open_and_search", "app": "chatgpt", "query": command[24:].strip()}
-        return None
-
-    def get_intent(self, command: str) -> dict[str, str]:
-        quick = self._quick_intent(command)
-        if quick:
-            return quick
-
-        intent_system_prompt = (
-            "You are a strict intent classifier for a voice assistant. "
-            "Return ONLY valid JSON with keys: action, app, query. "
-            "Allowed action values: open, search, open_and_search, chat. "
-            "RULES: "
-            "1. action=open ONLY when user explicitly says 'open [app]'. "
-            "2. action=search ONLY when user explicitly says 'search for X' or 'search X'. "
-            "3. action=open_and_search ONLY when user says 'open [app] and search X'. "
-            "4. action=chat for EVERYTHING else — greetings, questions, conversations, weather, news, opinions, advice. "
-            "IMPORTANT: Casual questions like 'how are you', 'what is X', 'tell me about X', "
-            "'how's the weather' are ALL action=chat. Never search unless the word 'search' is explicitly spoken. "
-            "No markdown, no extra text, no explanation. Only JSON."
-        )
-        parser_prompt = (
-            f"Classify this voice command: '{command}'\n"
-            "Remember: only use action=search if the user literally said the word 'search'.\n"
-            "Everything else is action=chat.\n"
-            "Return JSON only."
-        )
-
-        raw = self._call_groq(parser_prompt, intent_system_prompt, timeout=8)
-        if not raw:
-            return {"action": "chat"}
-
-        try:
-            parsed = json.loads(raw)
-            action = parsed.get("action", "chat")
-            if action not in {"open", "search", "open_and_search", "chat"}:
-                return {"action": "chat"}
-            return {
-                "action": action,
-                "app": str(parsed.get("app", "")).strip().lower(),
-                "query": str(parsed.get("query", "")).strip(),
-            }
-        except json.JSONDecodeError:
-            return {"action": "chat"}
-
-    # ------------------------------------------------------------------
-    # Chat
-    # ------------------------------------------------------------------
-
-    def generate_chat_response(self, user_text: str, model: str | None = None) -> str:
-        self.conversation_history.append(
-            {"role": "user", "content": user_text})
-        self.conversation_history = self.conversation_history[-6:]
-
-        history_text = "\n".join(
-            f"{m['role']}: {m['content']}" for m in self.conversation_history
-        )
-        chat_system_prompt = (
-            "You are V-ROOM, an AI voice assistant like Jarvis from Iron Man. "
-            "You are sharp, witty, intelligent, and slightly personality-driven. "
-            "You speak in short punchy sentences — this is voice output, not text. "
-            "Never use bullet points, numbering, or markdown. "
-            "Never say 'As an AI' or 'I cannot'. "
-            "Answer directly and confidently. Max 2-3 sentences unless asked to elaborate. "
-            "You have memory of this conversation and refer to it naturally."
-        )
-        prompt = f"Conversation:\n{history_text}\nassistant:"
-        reply = self._call_groq(prompt, chat_system_prompt, timeout=20, model=model)
-        if not reply:
-            return "I am unable to respond right now."
-
-        self.conversation_history.append(
-            {"role": "assistant", "content": reply})
-        self.conversation_history = self.conversation_history[-6:]
-        return reply
-
-    # ------------------------------------------------------------------
-    # Browser & in-tab search
-    # ------------------------------------------------------------------
-
-    def open_in_browser(self, app: str = "", query: str = "") -> bool:
-        target_app = (app or self.current_app or "chrome").lower()
-
-        if query:
-            if target_app == "youtube":
-                url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
-            else:
-                url = f"https://www.google.com/search?q={urllib.parse.quote_plus(query)}"
-        else:
-            url = self.APP_URLS.get(target_app, "")
-            if not url:
-                url = f"https://www.google.com/search?q={urllib.parse.quote_plus(target_app)}"
-
-        try:
-            opened = webbrowser.open(url, new=2, autoraise=True)
-            self.current_app = target_app
-            return bool(opened)
-        except Exception as exc:
-            print(f"Browser open error: {exc}")
-            self.speak("Browser could not be opened.")
-            return False
-
-    def search_in_current_youtube_tab(self, query: str) -> None:
-        """
-        Uses YouTube's '/' keyboard shortcut to focus the search bar,
-        clears it, types the query, and hits Enter — all in the same tab.
-        """
-        try:
-            time.sleep(0.8)
-            sw, sh = pyautogui.size()
-            pyautogui.click(sw // 2, sh // 2)
-            time.sleep(0.4)
-
-            pyautogui.press('/')       # YouTube shortcut: focus search bar
-            time.sleep(0.5)
-
-            pyautogui.hotkey('ctrl', 'a')
-            time.sleep(0.2)
-            pyautogui.press('delete')
-            time.sleep(0.2)
-
-            pyautogui.write(query, interval=0.05)
-            time.sleep(0.3)
-            pyautogui.press('enter')
-            print(f"Searched '{query}' in current YouTube tab.")
-
-        except Exception as exc:
-            print(f"YouTube in-tab search error: {exc}")
-            self.speak("Could not search in tab. Opening new tab instead.")
-            self.open_in_browser(app="youtube", query=query)
-
-    def search_in_current_chatgpt_tab(self, query: str) -> None:
-        """
-        Clicks ChatGPT's message input box at the bottom of the screen,
-        clears it, types the query, and presses Enter to send.
-        """
-        try:
-            time.sleep(0.8)
-            sw, sh = pyautogui.size()
-
-            # ChatGPT's input box sits near the bottom-center of the page
-            pyautogui.click(sw // 2, int(sh * 0.88))
-            time.sleep(0.5)
-
-            pyautogui.hotkey('ctrl', 'a')
-            time.sleep(0.2)
-            pyautogui.press('delete')
-            time.sleep(0.2)
-
-            pyautogui.write(query, interval=0.05)
-            time.sleep(0.3)
-            pyautogui.press('enter')
-            print(f"Sent '{query}' to current ChatGPT tab.")
-
-        except Exception as exc:
-            print(f"ChatGPT in-tab search error: {exc}")
-            self.speak(
-                "Could not type in ChatGPT tab. Opening new tab instead.")
-            self.open_in_browser(app="chatgpt", query=query)
-
-    def search_in_current_tab(self, query: str) -> None:
-        """Routes to the correct in-tab search based on current app."""
-        if self.current_app in {"chatgpt", "chat gpt"}:
-            self.search_in_current_chatgpt_tab(query)
-        elif self.current_app == "youtube":
-            self.search_in_current_youtube_tab(query)
-        else:
-            self.open_in_browser(query=query)
-
-    # ------------------------------------------------------------------
-    # Planner / router / executor integration
-    # ------------------------------------------------------------------
-
-    def _store_routing_info(self, model: str) -> None:
-        decision = self.router.get_decision()
-        self.last_routing_info = {
-            "model": model,
-            "task_type": decision.task_type,
-            "reason": decision.reason,
-            "confidence": decision.confidence,
-            "temperature": decision.temperature,
-            "max_tokens": decision.max_tokens,
-            "estimated_latency": decision.estimated_latency,
-            "matched_keywords": decision.matched_keywords,
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "room_active": self.room_active,
+            "mic_ok": self.mic_ok,
+            "memory_count": self.memory.count,
+            "routing": self.last_routing.as_dict() if self.last_routing else None,
         }
 
-    def _planner_needs_chat_fallback(self, plan: TaskPlan) -> bool:
-        return (
-            plan.task_type == TaskType.CHAT
-            and plan.reason.startswith("No planner keywords matched")
-        )
+    # ── speaking ──────────────────────────────────────────────────────────
+    def say(self, text: str) -> None:
+        print(f"{config.ASSISTANT_NAME}: {text}")
+        self.emit("agent", id=next(self._ids), text=text, final=True)
+        self.speaker.say(text)
 
-    def _plan_needs_llm_response(self, plan: TaskPlan) -> bool:
-        return plan.task_type in {
-            TaskType.CHAT,
-            TaskType.CODING,
-        } or any(
-            action.action_name in {"chat_response", "generate_code_response"}
-            for action in plan.actions
-        )
+    # ── public controls (thread-safe) ─────────────────────────────────────
+    def submit_text(self, text: str) -> None:
+        """A typed command from the UI."""
+        if text and text.strip():
+            self._inbox.put(text.strip())
 
-    def _execute_browser_action(self, action) -> object:
-        app = str(action.parameters.get("app", "")).strip().lower()
-        query = str(action.parameters.get("query", "")).strip()
+    def request_listen(self) -> None:
+        """The UI mic button: wake the room (if needed) and listen right now."""
+        self._inbox.put(_LISTEN)
 
-        if action.action_name == "prepare_search_query":
-            return {"query": query}
+    def stop(self) -> None:
+        self._running.clear()
+        self._inbox.put(None)
 
-        if action.action_name == "execute_search" or action.action_name.startswith("search_"):
-            if not query:
-                return {"message": "No search query provided."}
+    def shutdown(self, message: str = "Shutting down V-ROOM. Goodbye!") -> None:
+        """Say goodbye, finish speaking, then end the whole program."""
+        self.room_active = False
+        self.say(message)
+        self.speaker.wait(timeout=15)
+        self.stop()
 
-            if self.current_app in {"youtube", "chatgpt", "chat gpt"}:
-                self.search_in_current_tab(query)
-            else:
-                self.open_in_browser(app=app, query=query)
-            return {"message": f"Searched {query}.", "query": query}
+    # ── main loop ─────────────────────────────────────────────────────────
+    def run(self) -> None:
+        self._running.set()
+        self.set_state("idle")
+        try:
+            self.listener.calibrate()
+            self.mic_ok = True
+        except MicrophoneUnavailable as exc:
+            log.warning("No microphone: %s", exc)
+            self.mic_ok = False
+        self.emit("mic", ok=self.mic_ok)
+        self.emit("memory", status=f"{self.memory.count} saved")
 
-        if action.action_name.startswith("navigate_"):
-            target = app or action.action_name.removeprefix("navigate_").replace("_", " ")
-            self.open_in_browser(app=target)
-            return {"message": f"Opened {target}.", "app": target}
+        if self.mic_ok:
+            self.say('V-ROOM online. Say "room" to begin.')
+        else:
+            self.say("V-ROOM online, but I can't find a microphone. You can type commands instead.")
 
-        self.open_in_browser(app=app or "chrome")
-        return {"message": f"Opened {app or 'chrome'}.", "app": app or "chrome"}
+        while self._running.is_set():
+            try:
+                self._tick()
+            except KeyboardInterrupt:
+                break
+            except Exception:  # noqa: BLE001
+                log.exception("Unexpected error in main loop")
+                self.say("Something went wrong, but I'm still here.")
+        self.set_state("shutdown")
+        log.info("V-ROOM stopped.")
 
-    def _execute_memory_action(self, action) -> str:
-        if action.action_name == "save_memory":
-            text = str(action.parameters.get("text", "")).strip()
-            if text.lower().startswith(("what do you remember", "what's in memory", "what is in memory")):
-                return self.memory.recall()
-            return self.memory.remember(text)
-        if action.action_name == "forget_memory":
-            return self.memory.forget(str(action.parameters.get("text", "")))
-        if action.action_name == "recall_memory":
-            query = str(action.parameters.get("query", "")).strip()
-            return self.memory.recall(query or None)
-        return "Memory action completed."
+    def _tick(self) -> None:
+        # Typed commands and UI requests take priority over the microphone.
+        try:
+            item = self._inbox.get_nowait() if self.mic_ok else self._inbox.get(timeout=0.5)
+        except queue.Empty:
+            item = "" if not self.mic_ok else _LISTEN_PASSIVE
 
-    def _execute_vision_action(self, action) -> str:
-        if action.action_name == "capture_screen":
-            return self.vision.capture_screen()
-        if action.action_name == "analyze_screen":
-            return self.vision.analyze_screen(action.parameters.get("prompt"))
-        return "Vision action completed."
-
-    def _execute_chat_action(self, action) -> dict[str, str]:
-        return {"message": str(action.parameters.get("message", "")).strip()}
-
-    def _execute_system_action(self, action) -> dict[str, object]:
-        if action.action_name == "exit_room":
-            return {"exit_requested": True, "message": "Room collapsed. Goodbye!"}
-        if action.action_name == "system_status":
-            return {"message": "Systems are online."}
-        return {"message": "System action acknowledged."}
-
-    def _format_execution_response(
-        self,
-        plan: TaskPlan,
-        execution,
-        original_command: str,
-        selected_model: str,
-    ) -> str:
-        if self._plan_needs_llm_response(plan):
-            return self.generate_chat_response(original_command, model=selected_model)
-
-        successful_outputs = [
-            result.output for result in execution.results
-            if result.success and result.output
-        ]
-
-        for output in reversed(successful_outputs):
-            if isinstance(output, str):
-                return output
-            if isinstance(output, dict):
-                message = output.get("message") or output.get("response")
-                if message:
-                    return str(message)
-
-        if execution.success:
-            return "Done."
-
-        failed = next((result for result in execution.results if not result.success), None)
-        if failed and failed.error:
-            return f"I could not complete that. {failed.error}"
-        return "I could not complete that."
-
-    def _execution_requested_exit(self, execution) -> bool:
-        for result in execution.results:
-            output = result.output
-            if isinstance(output, dict) and output.get("exit_requested"):
-                return True
-        return False
-
-    def _execute_planned_command(self, command: str) -> bool:
-        plan = self.planner.plan(command)
-        selected_model = self.router.select_model(command)
-        self._store_routing_info(selected_model)
-
-        if self._planner_needs_chat_fallback(plan):
-            self.speak(self.generate_chat_response(command, model=selected_model))
-            return True
-
-        execution = self.executor.execute(plan)
-        response = self._format_execution_response(
-            plan,
-            execution,
-            command,
-            selected_model,
-        )
-        self.speak(response)
-        return not self._execution_requested_exit(execution)
-
-    # ------------------------------------------------------------------
-    # Execute intent
-    # ------------------------------------------------------------------
-
-    def execute_intent(self, intent: dict[str, str], original_command: str) -> None:
-        action = intent.get("action", "chat")
-        app = intent.get("app", "")
-        query = intent.get("query", "")
-
-        if action == "open":
-            target = app or "chrome"
-            spoken_target = "chat gpt" if target in {
-                "chatgpt", "chat gpt"} else target
-            self.speak(f"Opening {spoken_target}, got it.")
-            if not self.open_in_browser(app=target):
-                self.speak("I could not open the browser link.")
+        if item is None:
             return
-
-        if action == "search":
-            if not query:
-                self.speak("What should I search?")
-                try:
-                    query = self.listen(timeout=7, phrase_time_limit=8)
-                except Exception:
-                    self.speak("I did not catch that.")
-                    return
-
-            if self.current_app in {"youtube", "chatgpt", "chat gpt"}:
-                app_name = "YouTube" if self.current_app == "youtube" else "ChatGPT"
-                self.speak(f"Searching {query} on {app_name}, got it.")
-                self.search_in_current_tab(query)
-            else:
-                self.speak(f"Searching {query}, got it.")
-                if not self.open_in_browser(query=query):
-                    self.speak("I could not open search results.")
+        if item is _LISTEN:
+            if not self.room_active:
+                self.activate_room(greet=False)
+            self._listen_once(timeout=config.LISTEN_TIMEOUT)
             return
-
-        if action == "open_and_search":
-            target = app or "chrome"
-            spoken_target = "chat gpt" if target in {
-                "chatgpt", "chat gpt"} else target
-
-            # If target app is already open — search in same tab directly
-            already_open = (
-                (target == "youtube" and self.current_app == "youtube") or
-                (target in {"chatgpt", "chat gpt"}
-                 and self.current_app in {"chatgpt", "chat gpt"})
-            )
-
-            if already_open:
-                self.speak(f"Searching {query} on {spoken_target}, got it.")
-                self.search_in_current_tab(query)
-                return
-
-            # Otherwise open the app first, wait for it to load, then search in tab
-            self.speak(f"Opening {spoken_target}, got it.")
-            if not self.open_in_browser(app=target):
-                self.speak("I could not open the browser link.")
-                return
-
-            if query:
-                self.speak(f"Searching {query}, got it.")
-                time.sleep(3)  # wait for page to fully load
-                self.search_in_current_tab(query)
+        if item is _LISTEN_PASSIVE:
+            # Short timeout so typed commands are picked up quickly.
+            self._listen_once(timeout=2.5, passive=True)
             return
+        if isinstance(item, str) and item:
+            self.emit("you", text=item)
+            self.handle_command(item, typed=True)
 
-        # Default: chat
-        response = self.generate_chat_response(original_command)
-        self.speak(response)
+    def _listen_once(self, timeout: float, passive: bool = False) -> None:
+        if self.speaker.busy:
+            self.speaker.wait()  # never listen to our own voice
+            time.sleep(config.POST_SPEECH_DELAY)
+        if not self.room_active and not passive:
+            return
+        self.set_state("listening" if self.room_active else "idle")
+        try:
+            text = self.listener.listen(timeout=timeout)
+        except MicrophoneUnavailable:
+            self.mic_ok = False
+            self.emit("mic", ok=False)
+            self.say("I lost the microphone. You can still type commands.")
+            return
+        if not text:
+            return
+        if not self.room_active and not is_wake(text) and not is_exit(text):
+            log.info("Heard (room closed, ignored): %s", text)
+            return
+        print(f"You: {text}")
+        self.emit("you", text=text)
+        self.handle_command(text, typed=False)
 
-    # ------------------------------------------------------------------
-    # Command handler
-    # ------------------------------------------------------------------
+    # ── command handling ──────────────────────────────────────────────────
+    def activate_room(self, greet: bool = True) -> None:
+        self.room_active = True
+        self.set_state("room_active")
+        if config.PLAY_ROOM_SOUND:
+            play_sound(config.ROOM_SOUND_FILE)
+        if greet:
+            self.say("Room established. What do you need?")
 
-    def handle_command(self, command: str) -> bool:
-        cleaned = command.strip().lower()
+    def collapse_room(self, message: str = "Room collapsed. Say room when you need me.") -> None:
+        self.room_active = False
+        self.say(message)
+        self.set_state("idle")
 
-        if cleaned in self.EXIT_WORDS:
-            self.speak("Room collapsed. Goodbye!")
-            return False
+    def handle_command(self, text: str, typed: bool = False) -> None:
+        stripped = text.strip()
+        wake = _WAKE_RE.match(stripped)
+        remainder = stripped[wake.end():].strip() if wake else stripped
+        if not wake and is_wake(stripped):
+            wake, remainder = True, ""
+
+        # Exit words switch the whole program off — whether the room is open or not.
+        if is_exit(remainder):
+            self.shutdown()
+            return
 
         if not self.room_active:
-            if cleaned == self.TRIGGER_WORD:
-                # REMOVED: play_room_sound() has been commented out to stop the sound effect
-                # self.play_room_sound() 
-                self.speak("Room established.")
-                self.speak(
-                    "Welcome to the virtual room. What do you want to do today?")
-                self.room_active = True
+            if wake or typed:
+                self.activate_room(greet=not remainder)
+                if not remainder:
+                    return
             else:
-                self.speak("Say room to establish the room first.")
-            return True
+                log.info("Ignored (room not active): %s", stripped)
+                return
+        elif wake and not remainder:
+            self.say("I'm here.")
+            return
 
-        return self._execute_planned_command(cleaned)
+        self.set_state("processing")
+        self.process(remainder)
+        if self.room_active and self.state == "processing":
+            self.set_state("room_active")
 
-    # ------------------------------------------------------------------
-    # Main loop
-    # ------------------------------------------------------------------
+    def process(self, command: str) -> None:
+        plan = self.planner.plan(command)
+        self.emit("planner", status=f"{plan.intent.value} · {plan.describe()}")
+        log.info("Plan: %s", plan.describe())
 
-    def run(self) -> None:
-        print("ROOM Agent Started")
-        self.speak("Say room to establish the room.")
-        self.speak("Voice and text responses are active.")
+        if plan.intent is Intent.CHAT:
+            decision = self.router.route(plan.command)
+            self._publish_routing(decision)
+            self.chat(plan.command, decision)
+            return
 
-        while True:
-            try:
-                command = self.listen()
-                if not command:
-                    continue
-                if not self.handle_command(command):
-                    break
-            except sr.WaitTimeoutError:
-                continue
-            except sr.UnknownValueError:
-                self.speak("I did not catch that.")
-            except sr.RequestError:
-                self.speak("Speech recognition service is unavailable.")
-            except KeyboardInterrupt:
-                self.speak("Room collapsed.")
-                break
-            except Exception as exc:
-                print(f"Unexpected error: {exc}")
-                self.speak("An unexpected error occurred.")
+        self._publish_routing(self._decision_for(plan))
+        if plan.intent is Intent.VISION:
+            self.emit("vision", status="Looking at the screen…")
+        execution = self.executor.execute(plan)
+        if plan.intent is Intent.VISION:
+            self.emit("vision", status="Ready" if execution.ok else "Failed")
+        if plan.intent is Intent.MEMORY:
+            self.emit("memory", status=f"{self.memory.count} saved")
+
+        if execution.exit_requested:
+            self.shutdown(execution.message)
+            return
+        self.say(execution.message)
+
+    def _decision_for(self, plan: Plan) -> RoutingDecision:
+        if plan.intent is Intent.VISION and any(s.action == "analyze" for s in plan.steps):
+            return self.router.fixed("vision", model=config.VISION_MODEL, latency="medium", reason=plan.reason)
+        return self.router.fixed(plan.intent.value, reason=plan.reason)
+
+    def _publish_routing(self, decision: RoutingDecision) -> None:
+        self.last_routing = decision
+        self.emit("routing", **decision.as_dict())
+
+    # ── conversation ──────────────────────────────────────────────────────
+    def _system_prompt(self, message: str, decision: RoutingDecision) -> str:
+        parts = [PERSONA, f"Current local time: {datetime.now():%A %d %B %Y, %I:%M %p}."]
+        remembered = self.memory.context_for(message)
+        if remembered:
+            parts.append("Things the user asked you to remember:\n" + remembered)
+        if decision.system_hint:
+            parts.append(decision.system_hint)
+        return "\n\n".join(parts)
+
+    def chat(self, message: str, decision: RoutingDecision) -> str:
+        messages = [{"role": "system", "content": self._system_prompt(message, decision)}]
+        messages.extend(self.history)
+        messages.append({"role": "user", "content": message})
+
+        reply_id = next(self._ids)
+        full, pending = "", ""
+        speak_while_streaming = decision.task_type != "coding"
+        try:
+            for delta in llm.stream_chat(
+                messages, model=decision.model, temperature=decision.temperature, max_tokens=decision.max_tokens
+            ):
+                full += delta
+                self.emit("agent", id=reply_id, text=full, final=False)
+                if speak_while_streaming:
+                    pending += delta
+                    sentences, pending = split_sentences(pending)
+                    for sentence in sentences:
+                        self.speaker.say(sentence)
+        except LLMError as exc:
+            log.error("Chat failed: %s", exc)
+            if not full:
+                self.say("I can't reach my language model right now. Check the internet connection.")
+                return ""
+
+        full = full.strip() or "I don't have an answer for that."
+        if speak_while_streaming:
+            self.speaker.say(pending)
+        else:
+            self.speaker.say(full)
+        print(f"{config.ASSISTANT_NAME}: {full}")
+        self.emit("agent", id=reply_id, text=full, final=True)
+
+        self.history.append({"role": "user", "content": message})
+        self.history.append({"role": "assistant", "content": full})
+        return full
+
+
+
+def main() -> None:
+    setup_logging()
+    agent = VoiceAgent()
+    try:
+        agent.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        agent.speaker.wait(timeout=5)
 
 
 if __name__ == "__main__":
-    VoiceAgent().run()
+    main()

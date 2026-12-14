@@ -32,3 +32,15 @@ Thumbs.db
 
 # Runtime data
 memory/memory.json.bak
+
+# Local-only V-ROOM files
+_backup_v1/
+vroom.log*
+memory/memory.json
+memory/*.tmp
+memory/*.corrupt.json
+model/
+room.ppn
+*.lnk
+.agents/
+.codex/

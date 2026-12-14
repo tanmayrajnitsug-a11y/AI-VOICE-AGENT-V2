@@ -5,7 +5,7 @@ a = Analysis(
     ['room_agent.py'],
     pathex=[],
     binaries=[],
-    datas=[('room_sound.wav', '.')],
+    datas=[('room_sound.wav', '.'), ('index.html', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
